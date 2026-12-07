@@ -1,0 +1,9 @@
+target/
+Cargo.lock
+
+# Editors and OS
+.vscode/
+.idea/
+*.pdb
+Thumbs.db
+.DS_Store

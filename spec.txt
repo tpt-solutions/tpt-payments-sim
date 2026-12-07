@@ -1,0 +1,171 @@
+Design Specification: tpt-payments-sim (v0.1.0)
+Repository: tpt-payments-sim
+Maintainer: TPT Solutions
+Licence: MIT OR Apache-2.0
+Parent: tpt-singularity (wedge plan: INTEGRATION/wedge-payments.md)
+
+1. Purpose
+
+A fully simulated card payment network for the first wedge (tpt-payments with tpt-payment-merchant). It models an acquirer, a card scheme and an issuer, all in-house. It is the test bed on which the wedge's contracts, failure handling and audit trail are proven before any real partner is engaged.
+
+Hard boundaries:
+- It connects to no real network, scheme, acquirer or issuer.
+- It holds no real card data. PANs are test values.
+- It moves no real money. All amounts are NZD values in memory.
+- It is not a payment product. It must not be deployed to process live transactions. Live money is gated (tpt-singularity todo.md, Phase 8).
+
+2. Scope
+
+In scope:
+- Authorisation, capture, refund, reversal and expiry of card transactions.
+- Contract checks before any action leaves the acquirer.
+- Injected network faults: lost requests and lost responses.
+- Idempotent handling of every operation.
+- Settlement between acquirer and issuer records.
+- Recording of decisions in a tamper-evident audit log (tpt-mnemosyne).
+- A routing agent with a bounded capability that is revoked on repeated violations.
+
+Out of scope (for v0.1):
+- ISO 8583 bitmaps and wire formats. Messages are Rust structs.
+- Real latency, concurrency and clocks. Time is a logical tick.
+- Batch files, clearing cycles and interchange fees.
+- BIN tables, card schemes' rules beyond routing score, 3-D Secure, tokenisation.
+- Persistence of the transaction ledger. Only the audit log can be written to disk, through tpt-mnemosyne-store.
+
+3. Architecture
+
+3.1 Parties
+
+Acquirer (Simulation in lib.rs). Receives merchant requests, applies the Policy contracts, selects a route, sends to the issuer through the Network, and keeps the transaction ledger.
+
+Scheme (routes). Two routes are modelled: SCHEME-A (score 95) and SCHEME-B (score 60). The highest-scoring route that is up is used. Both reach the same issuer. The scheme does not hold state.
+
+Issuer (issuer.rs). Holds available funds per PAN, places holds on authorisation, posts captures, credits refunds, releases holds on reversal and expiry. It keeps idempotency records keyed by operation and trace number.
+
+Network (network.rs). The transport between acquirer and issuer. For each exchange it may lose the request (the issuer never acts) or lose the response (the issuer acts, but the acquirer gets a timeout). Faults are drawn from a seeded generator, so runs are reproducible.
+
+Routing agent and capability (Capability in lib.rs). The acquirer's authorisation logic acts as an agent holding a capability: it may authorise up to a per-request grant (500.00 NZD). A request above the grant is an out-of-bounds attempt. After a set number of attempts (3), the capability is revoked and no new authorisations are accepted.
+
+3.2 Time
+
+Time is a logical tick (u64), advanced by the caller.
+- TICKS_PER_DAY = 100. Merchant daily limits reset at each day boundary, day = tick / TICKS_PER_DAY.
+- AUTH_EXPIRY_TICKS = 700. An authorisation older than this is released by the issuer instead of being captured.
+
+3.3 Transaction lifecycle
+
+States (TxnState):
+- Authorised: hold placed; capture possible.
+- Declined(reason): the issuer refused. No hold exists.
+- Blocked(label): a contract or the capability stopped the request before it left the acquirer. No hold exists.
+- Reversed(reason): authorisation timed out and the hold was reversed.
+- Captured: amount posted. Refunds are tracked on the transaction.
+- Expired: the issuer released an old hold.
+- NeedsReview(reason): the outcome is unknown after retries. A person resolves it. This is the only state reached when the system cannot prove what the issuer did.
+
+Operations:
+- authorise(merchant, pan, amount): one attempt. If the reply is lost, the acquirer sends a reversal with up to CONFIRM_ATTEMPTS retries.
+- capture(stan, amount): must not exceed the authorised amount (C6). Up to CONFIRM_ATTEMPTS retries. Idempotent on trace number.
+- refund(stan, amount, reference): must not exceed captured minus refunded (C5). Up to CONFIRM_ATTEMPTS retries. Idempotent on the caller-supplied reference. A timed-out refund returns Unconfirmed; the caller retries with the same reference.
+- settle(): compares the acquirer's net per trace number with the issuer's posted net minus refunds. Returns matched count, discrepancies, and acquirer net per merchant.
+
+3.4 Contracts
+
+Checked by the acquirer before any action leaves it. Each returns Allow or Block with a label. The label is recorded in the audit log.
+
+C1 per-transaction limit: amount <= policy.per_txn_limit (default 1000.00 NZD).
+C2 merchant daily limit: merchant's live authorised total for the day, plus this amount, <= policy.merchant_daily_limit (default 3000.00 NZD). Live means Authorised or Captured.
+C3 route score: selected route's score >= policy.min_route_score (default 50).
+C4 currency: currency is in policy.allowed_currencies (default NZD only). Checked first.
+C5 refund: amount <= captured minus already refunded.
+C6 capture: amount <= authorised amount.
+
+Contracts are plain code in this version. They are designed to be replaced by tpt-logic QF_LRA contracts with the same inputs and verdicts (see section 6).
+
+3.5 Audit log
+
+Every decision is appended to a tpt-mnemosyne MemoryLog:
+- contract decisions (allowed or blocked), routing choices and capability refusals: KIND_DECISION, verified, with a proof reference;
+- capability revocation: KIND_REVOCATION, verified;
+- issuer outcomes (approved, declined, captured, refunded, timed out, reversed): KIND_NOTE, unverified, because they are facts reported by the network, not checked by a contract.
+
+The proof reference is SHA-256 of the decision payload. This stands in for a tpt-logic certificate (section 6).
+
+3.6 Settlement
+
+For each trace number: acquirer net is the captured amount minus refunds, recorded only if the acquirer state is Captured. Issuer net is the posted amount minus refunds posted by the issuer. A trace number matches when both sides exist and are equal. Anything else is a discrepancy. A capture the issuer posted but the acquirer never confirmed (NeedsReview) appears as a discrepancy with acquirer = none.
+
+4. Invariants
+
+These must hold for every run. They are tested.
+
+I1 Conservation. For each card: initial balance = available + holds + posted - refunded. No money is created or destroyed by any sequence of operations, including under lost requests and lost responses.
+I2 Idempotence. Repeating an operation with the same key (trace number for authorise, capture and reversal; reference for refund) has the same effect as doing it once.
+I3 No orphan holds. A timed-out authorisation ends with its hold released, or with the transaction in NeedsReview. Under a lost reversal, the hold may remain, and the transaction is NeedsReview.
+I4 Blocked means no money. A transaction blocked by a contract or the capability never reaches the issuer, and changes no balance.
+I5 Every decision is recorded. Every contract decision, block, revocation and refusal produces an audit entry.
+I6 Determinism. Same seed, same fault rates, same operation sequence: same audit log root and same network statistics.
+I7 Scope. A refund never exceeds what was captured. A capture never exceeds what was authorised.
+
+Note on I3: the implementation releases holds on a lost response with reversal retries. A lost reversal cannot be cleaned up by the acquirer alone. That case is surfaced as NeedsReview. It is not hidden.
+
+5. Interfaces
+
+Public API (lib.rs):
+- Simulation::new(seed, faults, policy)
+- issuer_mut().add_account(pan, available)
+- authorise(merchant, pan, amount) -> Result<stan, SimError>
+- capture(stan, amount) -> Result<TxnState, SimError>
+- refund(stan, amount, reference) -> Result<(), SimError>
+- settle() -> Result<SettlementReport, SimError>
+- txn(stan), txns(), log(), capability(), net_stats(), advance(ticks), set_primary_route_up(bool), set_faults(Faults), set_policy(Policy)
+
+Errors (SimError): ContractBlocked(label), CapabilityRevoked, UnknownTxn, InvalidState, IssuerDeclined, Unconfirmed{reference}, Money(MoneyError).
+
+A blocked or declined authorisation is not an error. It returns Ok(stan) with the state set. Errors are for callers that must act on them.
+
+Demo (src/bin/demo.rs): cargo run --bin demo -- [seed] [log-path]. Runs 80 transactions on four cards and three merchants, with 3% request loss and 3% response loss, and writes the audit log through tpt-mnemosyne-store. It reopens the file and checks the root and one inclusion proof.
+
+6. Stand-ins and swap points
+
+Each stand-in has a fixed interface, so the real component can replace it without changing callers.
+
+- Contracts (contracts.rs): check_auth, check_capture, check_refund. Replace with tpt-logic evaluation. Inputs and verdict labels stay the same.
+- Proof reference (decide() in lib.rs): replace SHA-256 of the payload with a tpt-logic certificate hash.
+- Capability (Capability in lib.rs): replace with tpt-kernel capability tokens. The check and revoke semantics stay the same.
+- Messages (structs): replace with ISO 8583 encode and decode, once the message format is confirmed (tpt-singularity INTEGRATION/wedge-payments.md, section 2).
+- Routes: replace with real scheme connections.
+
+7. Limits and known risks
+
+- Single process, single thread. No concurrency, so no races between merchants.
+- Issuer has no BIN table. Every PAN is an account.
+- Settlement compares nets per trace number. It does not model batches, cut-off times or clearing.
+- Daily limits use logical ticks, not wall time.
+- The audit log is in memory. The demo exports it after the run. Live durability belongs to tpt-mnemosyne-store, which is tested separately.
+- A lost reversal leaves a transaction in NeedsReview. There is no automatic resolution.
+- Contract semantics are only as good as the policy values. The policy here is a demo policy, not a risk policy.
+
+8. Test strategy
+
+tests/scenarios.rs (19 tests):
+- Lifecycle: authorise, capture, refund, settle; conservation at each step.
+- Each contract C1 to C6: blocked with the right label, no money change, decision recorded.
+- Routing: primary down, backup used, minimum score blocks it.
+- Issuer decline and insufficient funds: no hold left.
+- Expiry of an authorisation.
+- Capability revocation after repeated out-of-bounds requests.
+- Lost request and lost response on authorisation, reversal, capture and refund.
+- Settlement detects a capture the issuer posted but the acquirer did not confirm.
+- Refund idempotence on a shared reference.
+- Invariant tests: conservation under random faults over 20 seeds; audit log entries all provable; decisions verified and notes not.
+- Determinism across runs with the same seed.
+
+Acceptance for v0.1: all tests pass; clippy clean with -D warnings; cargo deny check licenses passes under the TPT policy; demo runs and the reopened log root matches.
+
+9. Dependencies
+
+- tpt-math-money (sibling repo tpt-math): exact decimal and money arithmetic.
+- tpt-mnemosyne-core, tpt-mnemosyne-crypto, tpt-mnemosyne-store (sibling repo tpt-mnemosyne): audit log, proof reference hashing, persistence.
+
+Path dependencies are used during development. Replace them with versioned dependencies before any publication.

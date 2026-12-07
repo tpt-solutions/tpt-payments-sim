@@ -1,0 +1,41 @@
+# cargo-deny policy for tpt-singularity and every TPT crate it integrates.
+# Rules come from spec.txt (licence policy) and GOVERNANCE.md.
+# Run: cargo deny check
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "thumbv6m-none-eabi",
+    "wasm32-unknown-unknown",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+# Inbound dependencies: MIT, BSD, Zlib, ISC, Unicode only.
+# Apache-2.0 on its own is NOT listed, so an Apache-2.0-only crate fails.
+# Dual "MIT OR Apache-2.0" crates pass through their MIT arm.
+# Apache-2.0 WITH LLVM-exception is also excluded: it is Apache-only too.
+allow = [
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

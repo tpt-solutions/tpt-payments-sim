@@ -1,0 +1,18 @@
+[package]
+name = "tpt-payments-sim"
+description = "Simulated card payment network (acquirer, scheme, issuer) for the tpt-payments wedge. Not connected to any real network."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["TPT Solutions"]
+publish = false
+
+[dependencies]
+tpt-math-money = { path = "../tpt-math/crates/tpt-math-money" }
+tpt-mnemosyne-core = { path = "../tpt-mnemosyne/crates/tpt-mnemosyne-core" }
+tpt-mnemosyne-crypto = { path = "../tpt-mnemosyne/crates/tpt-mnemosyne-crypto" }
+tpt-mnemosyne-store = { path = "../tpt-mnemosyne/crates/tpt-mnemosyne-store" }
+
+[lints.rust]
+unsafe_code = "forbid"
