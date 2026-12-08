@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use tpt_math_money::{Money, MoneyError};
-use tpt_mnemosyne_core::{MemoryEntry, MemoryLog, KIND_DECISION, KIND_NOTE, KIND_REVOCATION};
+use tpt_mnemosyne_core::{
+    AgentId, MemoryEntry, MemoryLog, SessionId, KIND_DECISION, KIND_NOTE, KIND_REVOCATION,
+};
 use tpt_mnemosyne_crypto::sha256;
 
 use contracts::{AuthFacts, Policy, Verdict};
@@ -35,6 +37,10 @@ pub const TICKS_PER_DAY: u64 = 100;
 pub const AUTH_EXPIRY_TICKS: u64 = 7 * TICKS_PER_DAY;
 /// Attempts for operations that are idempotent and safe to retry.
 pub const CONFIRM_ATTEMPTS: u32 = 3;
+/// Identifies this simulator as the writer of every log entry. There is one simulated
+/// routing agent and one session per run, so fixed identifiers are enough here.
+const SIM_AGENT: AgentId = AgentId([0u8; 32]);
+const SIM_SESSION: SessionId = SessionId([0u8; 16]);
 
 /// Errors from the simulation API. A blocked or declined transaction is not an error:
 /// it is recorded with a state, and returned from [`Simulation::authorise`] as `Ok`.
@@ -319,20 +325,35 @@ impl Simulation {
         // Stand-in for the tpt-logic certificate: a hash of the decision it checked.
         let proof_ref = sha256(&payload);
         self.log
-            .append(MemoryEntry::verified(self.tick, KIND_DECISION, payload, proof_ref));
+            .append(MemoryEntry::verified(
+                self.tick,
+                SIM_AGENT,
+                SIM_SESSION,
+                KIND_DECISION,
+                payload,
+                proof_ref,
+            ));
     }
 
     fn note(&mut self, stan: u64, text: &str) {
         let payload = format!("stan={stan} {text}").into_bytes();
         // Issuer outcomes are facts reported by the network, not checked by a contract.
-        self.log.append(MemoryEntry::new(self.tick, KIND_NOTE, payload));
+        self.log
+            .append(MemoryEntry::new(self.tick, SIM_AGENT, SIM_SESSION, KIND_NOTE, payload));
     }
 
     fn revoke(&mut self) {
         let payload = b"routing capability revoked after repeated out-of-bounds requests".to_vec();
         let proof_ref = sha256(&payload);
         self.log
-            .append(MemoryEntry::verified(self.tick, KIND_REVOCATION, payload, proof_ref));
+            .append(MemoryEntry::verified(
+                self.tick,
+                SIM_AGENT,
+                SIM_SESSION,
+                KIND_REVOCATION,
+                payload,
+                proof_ref,
+            ));
     }
 
     fn insert_txn(&mut self, stan: u64, merchant: &str, pan: &str, authorised: Money, state: TxnState) {

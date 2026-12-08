@@ -205,7 +205,7 @@ fn main() {
     {
         let (mut store, _) = FileStore::open(&log_path).expect("open log file");
         for e in log.entries() {
-            store.append(e.clone()).expect("append to log file");
+            store.write(e.clone()).expect("append to log file");
         }
     }
     let (store, report) = FileStore::open(&log_path).expect("reopen log file");
