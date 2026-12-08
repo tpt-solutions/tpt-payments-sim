@@ -4,10 +4,10 @@ use tpt_math_money::{Currency, Decimal, Money};
 use tpt_mnemosyne_core::{MemoryLog, KIND_DECISION, KIND_NOTE, KIND_REVOCATION};
 use tpt_payments_sim::contracts::Policy;
 use tpt_payments_sim::money::{nzd, zero};
-use tpt_payments_sim::network::{Faults, Rng};
+use tpt_payments_sim::network::{Fate, Faults, Rng};
 use tpt_payments_sim::{default_policy, SimError, Simulation, TxnState, AUTH_EXPIRY_TICKS, TICKS_PER_DAY};
 
-const PAN: &str = "4000000000000001";
+const PAN: &str = "4000000000000002";
 const MERCHANT: &str = "Kiwi Cafe";
 
 fn no_faults() -> Faults {
@@ -370,4 +370,126 @@ fn zero_amount_is_authorised_without_moving_money() {
     let stan = s.authorise(MERCHANT, PAN, zero()).unwrap();
     assert_eq!(s.txn(stan).unwrap().state, TxnState::Authorised);
     assert_money(&available(&s), "5000");
+}
+
+// ---- Boundaries ----
+
+#[test]
+fn per_transaction_limit_boundary_equal_is_allowed() {
+    let mut policy = default_policy();
+    policy.per_txn_limit = nzd("300");
+    let mut s = sim_with(1, no_faults(), policy);
+    let at = s.authorise(MERCHANT, PAN, nzd("300")).unwrap();
+    assert_eq!(s.txn(at).unwrap().state, TxnState::Authorised, "300.00 equals the limit");
+    let over = s.authorise(MERCHANT, PAN, nzd("300.01")).unwrap();
+    assert_eq!(s.txn(over).unwrap().state, TxnState::Blocked("C1 per-transaction limit"));
+}
+
+#[test]
+fn daily_limit_boundary_projected_total_equal_to_limit_is_allowed() {
+    let mut policy = default_policy();
+    policy.merchant_daily_limit = nzd("150");
+    let mut s = sim_with(1, no_faults(), policy);
+    let a = s.authorise(MERCHANT, PAN, nzd("100")).unwrap();
+    let b = s.authorise(MERCHANT, PAN, nzd("50")).unwrap();
+    assert_eq!(s.txn(a).unwrap().state, TxnState::Authorised);
+    assert_eq!(s.txn(b).unwrap().state, TxnState::Authorised, "150.00 equals the limit");
+    let c = s.authorise(MERCHANT, PAN, nzd("0.01")).unwrap();
+    assert_eq!(s.txn(c).unwrap().state, TxnState::Blocked("C2 merchant daily limit"));
+}
+
+#[test]
+fn expiry_boundary_exactly_at_the_limit_still_captures() {
+    let mut s = sim();
+    let stan = s.authorise(MERCHANT, PAN, nzd("100")).unwrap();
+    s.advance(AUTH_EXPIRY_TICKS);
+    assert_eq!(s.capture(stan, nzd("100")).unwrap(), TxnState::Captured);
+    assert_conserved(&s, "5000");
+}
+
+// ---- Retries and refund guards ----
+
+#[test]
+fn capture_retry_after_a_lost_response_is_applied_once() {
+    let mut s = sim();
+    let stan = s.authorise(MERCHANT, PAN, nzd("100")).unwrap();
+    s.script_network([Fate::DropResponse, Fate::Ok]);
+    assert_eq!(s.capture(stan, nzd("80")).unwrap(), TxnState::Captured);
+    assert_money(&available(&s), "4920");
+    assert_eq!(s.issuer().posted()[&stan], nzd("80"));
+    assert!(s.settle().unwrap().discrepancies.is_empty());
+    assert_conserved(&s, "5000");
+}
+
+#[test]
+fn refund_with_a_new_reference_is_refused_while_one_is_unconfirmed() {
+    let mut s = sim();
+    let stan = s.authorise(MERCHANT, PAN, nzd("100")).unwrap();
+    s.capture(stan, nzd("100")).unwrap();
+    s.set_faults(all_faults(0, 1000));
+    assert_eq!(s.refund(stan, nzd("40"), 3), Err(SimError::Unconfirmed { reference: 3 }));
+    s.set_faults(no_faults());
+    assert_eq!(
+        s.refund(stan, nzd("10"), 4),
+        Err(SimError::RefundPending { stan, reference: 3 })
+    );
+    s.refund(stan, nzd("40"), 3).unwrap();
+    s.refund(stan, nzd("10"), 4).unwrap();
+    assert_money(&available(&s), "4950");
+}
+
+#[test]
+fn reference_reused_for_a_different_refund_is_refused() {
+    let mut s = sim();
+    let stan = s.authorise(MERCHANT, PAN, nzd("100")).unwrap();
+    s.capture(stan, nzd("100")).unwrap();
+    s.refund(stan, nzd("40"), 5).unwrap();
+    assert_eq!(
+        s.refund(stan, nzd("30"), 5),
+        Err(SimError::InvalidState("reference already used for a different refund"))
+    );
+    assert_money(&available(&s), "4940");
+}
+
+#[test]
+fn settlement_finds_a_refund_the_issuer_posted_but_the_acquirer_did_not_record() {
+    let mut s = sim();
+    let stan = s.authorise(MERCHANT, PAN, nzd("100")).unwrap();
+    s.capture(stan, nzd("100")).unwrap();
+    s.set_faults(all_faults(0, 1000));
+    assert_eq!(s.refund(stan, nzd("40"), 3), Err(SimError::Unconfirmed { reference: 3 }));
+    s.set_faults(no_faults());
+
+    let report = s.settle().unwrap();
+    assert_eq!(report.discrepancies.len(), 1);
+    assert_eq!(report.discrepancies[0].acquirer, Some(nzd("100")));
+    assert_eq!(report.discrepancies[0].issuer, Some(nzd("60")));
+
+    // The retry with the same reference is a no-op at the issuer and clears the discrepancy.
+    s.refund(stan, nzd("40"), 3).unwrap();
+    let healed = s.settle().unwrap();
+    assert!(healed.discrepancies.is_empty());
+    assert_eq!(healed.matched, 1);
+    assert_conserved(&s, "5000");
+}
+
+// ---- Field checks ----
+
+#[test]
+fn malformed_pan_is_refused_with_a_typed_error_and_no_money_moves() {
+    let mut s = sim();
+    let err = s.authorise(MERCHANT, "4000000000000001", nzd("10")).unwrap_err();
+    assert_eq!(err, SimError::Malformed("PAN fails the Luhn check"));
+    assert!(s.txns().next().is_none(), "no transaction is recorded");
+    assert_money(&available(&s), "5000");
+    assert_eq!(s.capability().violations(), 0, "a malformed request does not count against the grant");
+    assert!(s.log().entries().iter().any(|e| e.kind == KIND_DECISION
+        && String::from_utf8_lossy(&e.payload).contains("refused: malformed")));
+}
+
+#[test]
+fn amount_with_more_than_two_decimal_places_is_refused() {
+    let mut s = sim();
+    let err = s.authorise(MERCHANT, PAN, nzd("10.005")).unwrap_err();
+    assert_eq!(err, SimError::Malformed("amount has more than two decimal places"));
 }

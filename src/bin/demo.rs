@@ -70,11 +70,17 @@ fn main() {
     let policy: Policy = default_policy();
     let mut sim = Simulation::new(seed, faults, policy);
 
+    // The audit log is written to the file as the run goes, not only at the end.
+    let _ = std::fs::remove_file(&log_path);
+    let (store, _) = FileStore::open(&log_path).expect("open log file");
+    sim.attach_store(store).expect("attach log file");
+
+    // Test PANs with valid Luhn check digits.
     let cards = [
-        ("4000000000000001", "800.00"),
-        ("4000000000000002", "1500.00"),
-        ("4000000000000003", "300.00"),
-        ("4000000000000004", "2500.00"),
+        ("4000000000000002", "800.00"),
+        ("4000000000000010", "1500.00"),
+        ("4000000000000028", "300.00"),
+        ("4000000000000036", "2500.00"),
     ];
     for (pan, bal) in cards {
         sim.issuer_mut().add_account(pan, nzd(bal));
@@ -198,16 +204,9 @@ fn main() {
         Err(e) => println!("settlement failed: {e}"),
     }
 
-    // Persist the audit log, reopen it, and check it.
+    // Reopen the file the run wrote, and check it against the in-memory log.
     let log = sim.log();
     let root = log.root();
-    let _ = std::fs::remove_file(&log_path);
-    {
-        let (mut store, _) = FileStore::open(&log_path).expect("open log file");
-        for e in log.entries() {
-            store.write(e.clone()).expect("append to log file");
-        }
-    }
     let (store, report) = FileStore::open(&log_path).expect("reopen log file");
     let reopened: &MemoryLog = store.log();
     println!("\nAudit log: {} entries, root {}", log.len(), hex(&root));

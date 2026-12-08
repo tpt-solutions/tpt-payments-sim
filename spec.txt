@@ -21,16 +21,17 @@ In scope:
 - Contract checks before any action leaves the acquirer.
 - Injected network faults: lost requests and lost responses.
 - Idempotent handling of every operation.
+- Field checks on each request: PAN length and Luhn check, amount scale and width, currency numeric code (ISO 8583 field rules).
 - Settlement between acquirer and issuer records.
 - Recording of decisions in a tamper-evident audit log (tpt-mnemosyne).
 - A routing agent with a bounded capability that is revoked on repeated violations.
 
 Out of scope (for v0.1):
-- ISO 8583 bitmaps and wire formats. Messages are Rust structs.
+- ISO 8583 bitmaps and wire formats. Messages are Rust structs; the field rules are checked on them (section 3.4a).
 - Real latency, concurrency and clocks. Time is a logical tick.
 - Batch files, clearing cycles and interchange fees.
 - BIN tables, card schemes' rules beyond routing score, 3-D Secure, tokenisation.
-- Persistence of the transaction ledger. Only the audit log can be written to disk, through tpt-mnemosyne-store.
+- Persistence of the transaction ledger. Only the audit log can be written to disk, through tpt-mnemosyne-store, as the run goes.
 
 3. Architecture
 
@@ -66,7 +67,7 @@ States (TxnState):
 Operations:
 - authorise(merchant, pan, amount): one attempt. If the reply is lost, the acquirer sends a reversal with up to CONFIRM_ATTEMPTS retries.
 - capture(stan, amount): must not exceed the authorised amount (C6). Up to CONFIRM_ATTEMPTS retries. Idempotent on trace number.
-- refund(stan, amount, reference): must not exceed captured minus refunded (C5). Up to CONFIRM_ATTEMPTS retries. Idempotent on the caller-supplied reference. A timed-out refund returns Unconfirmed; the caller retries with the same reference.
+- refund(stan, amount, reference): must not exceed captured minus refunded (C5). Up to CONFIRM_ATTEMPTS retries. Idempotent on the caller-supplied reference. A timed-out refund returns Unconfirmed; the caller retries with the same reference. While a refund on a transaction is unconfirmed, a refund with any other reference is refused with RefundPending. A reference already applied to a different refund is refused with InvalidState.
 - settle(): compares the acquirer's net per trace number with the issuer's posted net minus refunds. Returns matched count, discrepancies, and acquirer net per merchant.
 
 3.4 Contracts
@@ -80,11 +81,19 @@ C4 currency: currency is in policy.allowed_currencies (default NZD only). Checke
 C5 refund: amount <= captured minus already refunded.
 C6 capture: amount <= authorised amount.
 
+3.4a Field checks (validate.rs)
+
+Applied to every authorisation before the routing capability or any contract, so a malformed request is not counted against the grant:
+- PAN: 13 to 19 digits, Luhn check passes.
+- Amount: at most two decimal places, and at most 12 digits in minor units.
+- Currency: has an ISO 4217 numeric code. The table covers AUD, CAD, CHF, EUR, GBP, JPY, NZD, SGD and USD.
+A failed check returns Malformed(label), records a refused decision, and creates no transaction.
+
 Contracts are plain code in this version. They are designed to be replaced by tpt-logic QF_LRA contracts with the same inputs and verdicts (see section 6).
 
 3.5 Audit log
 
-Every decision is appended to a tpt-mnemosyne MemoryLog:
+Every decision is appended to a tpt-mnemosyne MemoryLog. The log can be mirrored to a FileStore with attach_store; each entry is then written durably before the operation that produced it returns. The store must be empty when attached.
 - contract decisions (allowed or blocked), routing choices and capability refusals: KIND_DECISION, verified, with a proof reference;
 - capability revocation: KIND_REVOCATION, verified;
 - issuer outcomes (approved, declined, captured, refunded, timed out, reversed): KIND_NOTE, unverified, because they are facts reported by the network, not checked by a contract.
@@ -118,13 +127,18 @@ Public API (lib.rs):
 - capture(stan, amount) -> Result<TxnState, SimError>
 - refund(stan, amount, reference) -> Result<(), SimError>
 - settle() -> Result<SettlementReport, SimError>
-- txn(stan), txns(), log(), capability(), net_stats(), advance(ticks), set_primary_route_up(bool), set_faults(Faults), set_policy(Policy)
+- txn(stan), txns(), pending_refund(stan), log(), store(), capability(), net_stats(), advance(ticks), set_primary_route_up(bool), set_faults(Faults), script_network(fates), set_policy(Policy), attach_store(FileStore)
+- script_network(fates) queues exact per-exchange fates (Ok, DropRequest, DropResponse) for tests.
 
-Errors (SimError): ContractBlocked(label), CapabilityRevoked, UnknownTxn, InvalidState, IssuerDeclined, Unconfirmed{reference}, Money(MoneyError).
+Commands (script.rs, binary tpt-sim behind the `cli` feature): card, authorise, capture, refund, route, advance, faults, settle, report. A script run is a replay: the same seed and script give the same transcript and log root. `tpt-sim report LOG_FILE` prints the report of section 5a from a log file.
+
+5a Report (report.rs): for each trace number, the decisions and notes in order; every refusal with its rule; every capability revocation.
+
+Errors (SimError): ContractBlocked(label), CapabilityRevoked, UnknownTxn, InvalidState, IssuerDeclined, Unconfirmed{reference}, RefundPending{stan, reference}, Malformed(label), Persist(message), Money(MoneyError).
 
 A blocked or declined authorisation is not an error. It returns Ok(stan) with the state set. Errors are for callers that must act on them.
 
-Demo (src/bin/demo.rs): cargo run --bin demo -- [seed] [log-path]. Runs 80 transactions on four cards and three merchants, with 3% request loss and 3% response loss, and writes the audit log through tpt-mnemosyne-store. It reopens the file and checks the root and one inclusion proof.
+Demo (src/bin/demo.rs): cargo run --bin demo -- [seed] [log-path]. Runs 80 transactions on four cards and three merchants, with 3% request loss and 3% response loss. The audit log is written through tpt-mnemosyne-store as the run goes. The demo then reopens the file and checks the root and one inclusion proof.
 
 6. Stand-ins and swap points
 
@@ -135,6 +149,7 @@ Each stand-in has a fixed interface, so the real component can replace it withou
 - Capability (Capability in lib.rs): replace with tpt-kernel capability tokens. The check and revoke semantics stay the same.
 - Messages (structs): replace with ISO 8583 encode and decode, once the message format is confirmed (tpt-singularity INTEGRATION/wedge-payments.md, section 2).
 - Routes: replace with real scheme connections.
+- Field checks: the ISO 8583 field rules are applied to Rust structs now and to the wire fields later. The currency table covers only the listed codes.
 
 7. Limits and known risks
 
@@ -142,24 +157,26 @@ Each stand-in has a fixed interface, so the real component can replace it withou
 - Issuer has no BIN table. Every PAN is an account.
 - Settlement compares nets per trace number. It does not model batches, cut-off times or clearing.
 - Daily limits use logical ticks, not wall time.
-- The audit log is in memory. The demo exports it after the run. Live durability belongs to tpt-mnemosyne-store, which is tested separately.
+- The audit log is in memory and mirrored to a file when a store is attached. The mirror is only as durable as the store, which is tested separately in tpt-mnemosyne. Nothing in this repository seals the log with a signed checkpoint; that needs tpt-mnemosyne-checkpoint, which cannot yet be fetched as a dependency.
 - A lost reversal leaves a transaction in NeedsReview. There is no automatic resolution.
 - Contract semantics are only as good as the policy values. The policy here is a demo policy, not a risk policy.
 
 8. Test strategy
-
-tests/scenarios.rs (19 tests):
+tests/scenarios.rs (28 tests):
 - Lifecycle: authorise, capture, refund, settle; conservation at each step.
-- Each contract C1 to C6: blocked with the right label, no money change, decision recorded.
+- Each contract C1 to C6: blocked with the right label, no money change, decision recorded. Each limit at its exact value.
 - Routing: primary down, backup used, minimum score blocks it.
 - Issuer decline and insufficient funds: no hold left.
-- Expiry of an authorisation.
+- Expiry of an authorisation, at the limit and one tick past it.
 - Capability revocation after repeated out-of-bounds requests.
-- Lost request and lost response on authorisation, reversal, capture and refund.
-- Settlement detects a capture the issuer posted but the acquirer did not confirm.
-- Refund idempotence on a shared reference.
-- Invariant tests: conservation under random faults over 20 seeds; audit log entries all provable; decisions verified and notes not.
-- Determinism across runs with the same seed.
+- Lost request and lost response on authorisation, reversal, capture and refund. A capture whose first response is lost and whose retry succeeds.
+- Settlement detects a capture the issuer posted but the acquirer did not confirm, and a refund in the same position.
+- Refund idempotence on a shared reference, and refusal of a second refund while one is unconfirmed.
+- Field checks: malformed PAN and amount refused with typed errors.
+tests/faults.rs (3 tests): every operation under every sequence of fates across its attempts (81 cases for authorisation, 27 each for capture and refund).
+tests/properties.rs (2 tests): seeded random operation sequences over 40 seeds, with I1 to I7 checked after every operation; the states reached must cover every TxnState, so the property cannot pass vacuously. Determinism per seed (I6).
+tests/persistence.rs (2 tests): the audit log written to a file store reads back with the same root; a non-empty store is refused.
+Unit tests (12): field rules (validate.rs), the report (report.rs), and script replay (script.rs).
 
 Acceptance for v0.1: all tests pass; clippy clean with -D warnings; cargo deny check licenses passes under the TPT policy; demo runs and the reopened log root matches.
 
@@ -167,5 +184,6 @@ Acceptance for v0.1: all tests pass; clippy clean with -D warnings; cargo deny c
 
 - tpt-math-money (sibling repo tpt-math): exact decimal and money arithmetic.
 - tpt-mnemosyne-core, tpt-mnemosyne-crypto, tpt-mnemosyne-store (sibling repo tpt-mnemosyne): audit log, proof reference hashing, persistence.
+- No other dependencies. The `cli` feature adds none.
 
 Path dependencies are used during development. Replace them with versioned dependencies before any publication.

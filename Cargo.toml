@@ -16,3 +16,12 @@ tpt-mnemosyne-store = { git = "https://github.com/tpt-solutions/tpt-mnemosyne", 
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[features]
+# Builds the `tpt-sim` command-line front end. The library does not need it.
+cli = []
+
+[[bin]]
+name = "tpt-sim"
+path = "src/bin/tpt-sim.rs"
+required-features = ["cli"]

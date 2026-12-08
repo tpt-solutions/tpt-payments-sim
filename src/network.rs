@@ -20,6 +20,17 @@ pub struct Faults {
     pub drop_response_permille: u32,
 }
 
+/// The fate of one exchange. Used to script exact failures for a single attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// The exchange completes.
+    Ok,
+    /// The request is lost; the other side does not act.
+    DropRequest,
+    /// The other side acts, but the response is lost.
+    DropResponse,
+}
+
 /// Counters for a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetStats {
@@ -54,12 +65,15 @@ impl Rng {
     }
 }
 
+use std::collections::VecDeque;
+
 /// The transport. It decides whether each exchange is lost.
 #[derive(Debug)]
 pub struct Network {
     rng: Rng,
     faults: Faults,
     stats: NetStats,
+    script: VecDeque<Fate>,
 }
 
 impl Network {
@@ -69,12 +83,19 @@ impl Network {
             rng: Rng::new(seed),
             faults,
             stats: NetStats::default(),
+            script: VecDeque::new(),
         }
     }
 
     /// Changes the fault rates. Used by tests to force specific failures.
     pub fn set_faults(&mut self, faults: Faults) {
         self.faults = faults;
+    }
+
+    /// Queues exact fates for the next exchanges. Each queued fate is used once, in
+    /// order, instead of a random roll. When the queue is empty, the rates apply again.
+    pub fn script(&mut self, fates: impl IntoIterator<Item = Fate>) {
+        self.script.extend(fates);
     }
 
     /// Counters since creation.
@@ -93,15 +114,23 @@ impl Network {
     /// - Otherwise: `apply`'s result is returned.
     pub fn exchange<T>(&mut self, apply: impl FnOnce() -> T) -> Result<T, Timeout> {
         self.stats.exchanges += 1;
-        if self.roll(self.faults.drop_request_permille) {
-            self.stats.request_drops += 1;
-            return Err(Timeout);
+        let fate = match self.script.pop_front() {
+            Some(fate) => fate,
+            None if self.roll(self.faults.drop_request_permille) => Fate::DropRequest,
+            None if self.roll(self.faults.drop_response_permille) => Fate::DropResponse,
+            None => Fate::Ok,
+        };
+        match fate {
+            Fate::DropRequest => {
+                self.stats.request_drops += 1;
+                Err(Timeout)
+            }
+            Fate::DropResponse => {
+                apply();
+                self.stats.response_drops += 1;
+                Err(Timeout)
+            }
+            Fate::Ok => Ok(apply()),
         }
-        let result = apply();
-        if self.roll(self.faults.drop_response_permille) {
-            self.stats.response_drops += 1;
-            return Err(Timeout);
-        }
-        Ok(result)
     }
 }
