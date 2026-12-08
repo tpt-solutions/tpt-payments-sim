@@ -9,10 +9,10 @@ authors = ["TPT Solutions"]
 publish = false
 
 [dependencies]
-tpt-math-money = { git = "https://github.com/tpt-solutions/tpt-math" }
-tpt-mnemosyne-core = { git = "https://github.com/tpt-solutions/tpt-mnemosyne" }
-tpt-mnemosyne-crypto = { git = "https://github.com/tpt-solutions/tpt-mnemosyne" }
-tpt-mnemosyne-store = { git = "https://github.com/tpt-solutions/tpt-mnemosyne" }
+tpt-math-money = { git = "https://github.com/tpt-solutions/tpt-math", rev = "ae8b748ed5a748f0f58a078f3857c06e50d03688" }
+tpt-mnemosyne-core = { git = "https://github.com/tpt-solutions/tpt-mnemosyne", rev = "182a0e1f5ecd6ebedce1d0b78bfc561cea44b9d7" }
+tpt-mnemosyne-crypto = { git = "https://github.com/tpt-solutions/tpt-mnemosyne", rev = "182a0e1f5ecd6ebedce1d0b78bfc561cea44b9d7" }
+tpt-mnemosyne-store = { git = "https://github.com/tpt-solutions/tpt-mnemosyne", rev = "182a0e1f5ecd6ebedce1d0b78bfc561cea44b9d7" }
 
 [lints.rust]
 unsafe_code = "forbid"
